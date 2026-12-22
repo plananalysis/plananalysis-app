@@ -7,11 +7,16 @@ let package = Package(
     products: [
         .library(name: "PlanAnalysisCore", targets: ["PlanAnalysisCore"]),
         .executable(name: "PlanAnalysisApp", targets: ["PlanAnalysisApp"]),
+        .executable(name: "plananalysis", targets: ["PlanAnalysisCLI"]),
     ],
     targets: [
         .target(name: "PlanAnalysisCore"),
         .executableTarget(
             name: "PlanAnalysisApp",
+            dependencies: ["PlanAnalysisCore"]
+        ),
+        .executableTarget(
+            name: "PlanAnalysisCLI",
             dependencies: ["PlanAnalysisCore"]
         ),
         .testTarget(

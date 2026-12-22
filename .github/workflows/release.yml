@@ -1,0 +1,187 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.3.0)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release-macos:
+    runs-on: macos-15
+    env:
+      SWIFT_BUILD_FLAGS: "-c release --arch arm64 --arch x86_64"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: ver
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          VERSION="${TAG#v}"
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid release tag/version: $TAG" >&2
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          make check-version
+          PLIST_VER=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Info.plist)
+          if [ "$PLIST_VER" != "$VERSION" ]; then
+            echo "Tag version ($VERSION) does not match Info.plist ($PLIST_VER)" >&2
+            exit 1
+          fi
+
+      - name: Show Swift toolchain
+        run: swift --version
+
+      - name: Run unit tests
+        run: swift test --parallel
+
+      - name: Build universal CLI
+        run: |
+          swift build $SWIFT_BUILD_FLAGS --product plananalysis
+          CLI_BIN="$(swift build $SWIFT_BUILD_FLAGS --show-bin-path)/plananalysis"
+          echo "CLI_BIN=$CLI_BIN" >> "$GITHUB_ENV"
+          lipo -info "$CLI_BIN"
+          "$CLI_BIN" --version
+
+      - name: Smoke test CLI in isolated home
+        run: |
+          TMP_ROOT="$(mktemp -d)"
+          trap 'rm -rf "$TMP_ROOT"' EXIT
+          PLANANALYSIS_HOME="$TMP_ROOT/home" PLANANALYSIS_DATA_DIR="$TMP_ROOT/data" \
+            "$CLI_BIN" doctor --json >/dev/null
+          PLANANALYSIS_HOME="$TMP_ROOT/home" PLANANALYSIS_DATA_DIR="$TMP_ROOT/data" \
+            "$CLI_BIN" export audit -f json >/dev/null
+
+      - name: Package CLI tarball and checksum
+        run: |
+          VERSION="${{ steps.ver.outputs.version }}"
+          STAGE="dist/stage-cli"
+          rm -rf dist && mkdir -p "$STAGE"
+          cp "$CLI_BIN" "$STAGE/plananalysis"
+          chmod 755 "$STAGE/plananalysis"
+          cp README.md LICENSE "$STAGE/"
+          CLI_ARCHIVE="plananalysis-${VERSION}-macos-universal.tar.gz"
+          tar -C "$STAGE" -czf "dist/${CLI_ARCHIVE}" plananalysis README.md LICENSE
+          rm -rf "$STAGE"
+          (cd dist && shasum -a 256 "$CLI_ARCHIVE" > "${CLI_ARCHIVE}.sha256")
+          CLI_SHA="$(awk '{print $1}' "dist/${CLI_ARCHIVE}.sha256")"
+          echo "CLI_ARCHIVE=$CLI_ARCHIVE" >> "$GITHUB_ENV"
+          echo "CLI_SHA=$CLI_SHA" >> "$GITHUB_ENV"
+          ls -lh dist/
+
+      - name: Build and package universal App bundle
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          VERSION="${{ steps.ver.outputs.version }}"
+          swift build $SWIFT_BUILD_FLAGS --product PlanAnalysisApp
+          APP_BIN="$(swift build $SWIFT_BUILD_FLAGS --show-bin-path)/PlanAnalysisApp"
+          lipo -info "$APP_BIN"
+          APP_DIR="dist/PlanAnalysis.app"
+          rm -rf "$APP_DIR"
+          mkdir -p "$APP_DIR/Contents/MacOS"
+          cp "$APP_BIN" "$APP_DIR/Contents/MacOS/PlanAnalysis"
+          cp Info.plist "$APP_DIR/Contents/Info.plist"
+          printf 'APPL????' > "$APP_DIR/Contents/PkgInfo"
+          if [ -n "$APPLE_SIGNING_IDENTITY" ]; then
+            codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$APP_DIR"
+            echo "APP_SIGNED=true" >> "$GITHUB_ENV"
+          else
+            codesign --force --sign - "$APP_DIR"
+            echo "APP_SIGNED=false" >> "$GITHUB_ENV"
+          fi
+          APP_ARCHIVE="PlanAnalysis-${VERSION}-macos-universal.app.zip"
+          ditto -c -k --keepParent "$APP_DIR" "dist/${APP_ARCHIVE}"
+          (cd dist && shasum -a 256 "$APP_ARCHIVE" > "${APP_ARCHIVE}.sha256")
+          rm -rf "$APP_DIR"
+          echo "APP_ARCHIVE=$APP_ARCHIVE" >> "$GITHUB_ENV"
+
+      - name: Render Homebrew formula
+        run: |
+          TAG="${{ steps.ver.outputs.tag }}"
+          VERSION="${{ steps.ver.outputs.version }}"
+          sed \
+            -e "s|__VERSION__|${VERSION}|g" \
+            -e "s|__TAG__|${TAG}|g" \
+            -e "s|__SHA256__|${CLI_SHA}|g" \
+            Formula/plananalysis.rb > dist/plananalysis.rb
+          cat dist/plananalysis.rb
+
+      - name: Create release notes
+        run: |
+          TAG="${{ steps.ver.outputs.tag }}"
+          VERSION="${{ steps.ver.outputs.version }}"
+          SIGN_NOTE="⚠️ Ad-hoc signed preview (macOS Gatekeeper may warn; CLI tarball is recommended until Apple Developer ID notarization is enabled)."
+          if [ "$APP_SIGNED" = "true" ]; then
+            SIGN_NOTE="✅ Signed with Developer ID."
+          fi
+          cat > dist/release-notes.md <<EOF
+          ## PlanAnalysis ${TAG}
+
+          Native macOS 14+ AI coding-plan ROI & spend audit CLI + menu bar app (universal \`arm64\` + \`x86_64\`).
+
+          ### Quick install (CLI)
+          \`\`\`bash
+          curl -fsSL https://github.com/plananalysis/plananalysis-app/releases/download/${TAG}/${CLI_ARCHIVE} -o /tmp/${CLI_ARCHIVE}
+          tar -xzf /tmp/${CLI_ARCHIVE} -C /tmp plananalysis
+          install -m 755 /tmp/plananalysis /usr/local/bin/plananalysis || install -m 755 /tmp/plananalysis "\$HOME/.local/bin/plananalysis"
+          plananalysis doctor
+          \`\`\`
+
+          ### Zero-PII team audit export
+          \`\`\`bash
+          plananalysis export audit -f json -o seat-audit.json
+          \`\`\`
+          Send redacted exports to \`team@plananalysis.ai\` — details at https://plananalysis.ai/en/teams
+
+          ### macOS menu bar app
+          ${SIGN_NOTE}
+
+          ### Checksums (SHA-256)
+          - \`${CLI_ARCHIVE}\`: \`${CLI_SHA}\`
+          EOF
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || github.event.inputs.tag != ''
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.tag }}
+          name: PlanAnalysis ${{ steps.ver.outputs.tag }}
+          body_path: dist/release-notes.md
+          files: |
+            dist/${{ env.CLI_ARCHIVE }}
+            dist/${{ env.CLI_ARCHIVE }}.sha256
+            dist/${{ env.APP_ARCHIVE }}
+            dist/${{ env.APP_ARCHIVE }}.sha256
+            dist/plananalysis.rb
+
+      - name: Update Homebrew tap (optional)
+        if: startsWith(github.ref, 'refs/tags/v') || github.event.inputs.tag != ''
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          if [ -z "$HOMEBREW_TAP_TOKEN" ]; then
+            echo "HOMEBREW_TAP_TOKEN not set; skipping tap update (dist/plananalysis.rb is attached to the release)."
+            exit 0
+          fi
+          TAG="${{ steps.ver.outputs.tag }}"
+          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/plananalysis/homebrew-tap.git" /tmp/homebrew-tap
+          mkdir -p /tmp/homebrew-tap/Formula
+          cp dist/plananalysis.rb /tmp/homebrew-tap/Formula/plananalysis.rb
+          cd /tmp/homebrew-tap
+          git config user.name "plananalysis-bot"
+          git config user.email "team@plananalysis.ai"
+          git add Formula/plananalysis.rb
+          git diff --cached --quiet || (git commit -m "plananalysis ${TAG#v}" && git push)
